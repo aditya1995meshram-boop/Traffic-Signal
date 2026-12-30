@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Green Wave auto</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light dark;--stop:#c1362f;--go:#08784a}
+body{font:16px system-ui,sans-serif;max-width:420px;margin:auto;padding:16px}
+input,button{box-sizing:border-box;width:100%;font:inherit;padding:12px;margin:5px 0}
+#sign{width:210px;height:210px;margin:10px auto;border-radius:50%;border:16px solid var(--stop);display:flex;flex-direction:column;align-items:center;justify-content:center}
+#spd{font-size:5rem;font-weight:800;line-height:1}li.done{opacity:.4}
+</style></head><body>
+<h1>Green Wave</h1>
+<input id="dest" placeholder="Destination, e.g. a place name, Nagpur">
+<button id="start">Start</button>
+<div id="sign"><div id="spd">–</div><div>km/h</div></div>
+<p id="msg" aria-live="polite">Enter a destination and tap Start.</p>
+<button id="sync" disabled>Next signal just turned green</button>
+<ol id="list"></ol>
+<p><small>Estimates only. Obey the real signal and traffic. A passenger should tap the buttons. Map data © OpenStreetMap contributors.</small></p>
+<script>
+const $=id=>document.getElementById(id),say=t=>$('msg').textContent=t;
+let route=[],cum=[],sigs=[],pos=null,along=0,next=null,watch,timer;
+function m(a,b){const k=111320,x=(b[1]-a[1])*k*Math.cos(a[0]*Math.PI/180),y=(b[0]-a[0])*k;return Math.hypot(x,y)}
+function locate(p){ // nearest point on route: distance along it and offset
+  let best={off:1e9,s:0};
+  const k=Math.cos(p[0]*Math.PI/180);
+  for(let i=1;i<route.length;i++){
+    const a=route[i-1],b=route[i],dx=(b[1]-a[1])*k,dy=b[0]-a[0];
+    const t=Math.max(0,Math.min(1,(((p[1]-a[1])*k)*dx+(p[0]-a[0])*dy)/(dx*dx+dy*dy||1)));
+    const q=[a[0]+t*dy,a[1]+t*(b[1]-a[1])],off=m(p,q);
+    if(off<best.off)best={off,s:cum[i-1]+t*(cum[i]-cum[i-1])};
+  }
+  return best;
+}
+async function get(url,opt){const r=await fetch(url,opt);if(!r.ok)throw new Error('Map service returned '+r.status);return r.json()}
+const key=s=>'gw'+s.id,saved=s=>{try{return +localStorage.getItem(key(s))||0}catch(e){return 0}};
+async function build(from){
+  say('Finding your route…');
+  const g=await get('https://nominatim.openstreetmap.org/search?format=json&limit=1&q='+encodeURIComponent($('dest').value));
+  if(!g.length)throw new Error('Destination not found. Add the city name.');
+  const o=await get(`https://router.project-osrm.org/route/v1/driving/${from[1]},${from[0]};${g[0].lon},${g[0].lat}?overview=full&geometries=geojson`);
+  route=o.routes[0].geometry.coordinates.map(c=>[c[1],c[0]]);
+  cum=[0];for(let i=1;i<route.length;i++)cum[i]=cum[i-1]+m(route[i-1],route[i]);
+  say('Finding signals…');
+  const lat=route.map(p=>p[0]),lon=route.map(p=>p[1]);
+  const q=`[out:json];node[highway=traffic_signals](${Math.min(...lat)},${Math.min(...lon)},${Math.max(...lat)},${Math.max(...lon)});out;`;
+  const d=await get('https://overpass-api.de/api/interpreter',{method:'POST',body:new URLSearchParams({data:q})});
+  sigs=[];
+  d.elements.map(e=>({id:e.id,...locate([e.lat,e.lon])})).filter(e=>e.off<25).sort((a,b)=>a.s-b.s)
+   .forEach(e=>{if(!sigs.length||e.s-sigs[sigs.length-1].s>60)sigs.push(e)});
+  $('list').innerHTML=sigs.map((s,i)=>`<li>${((s.s-(i?sigs[i-1].s:0))/1000).toFixed(2)} km from ${i?'previous signal':'start'}</li>`).join('');
+}
+function advise(dist,t0){
+  const ph=(((Date.now()-t0)/1000)%180+180)%180,green=ph<90,left=green?90-ph:180-ph,fast=dist/50*3.6;
+  for(let i=0;;i++){
+    if(((i%2===0)!==green))continue;
+    const a=i?left+(i-1)*90:0,b=left+i*90-3,t=Math.max(fast,a?a+3:0);
+    if(t<=b)return Math.min(50,Math.floor(dist/t*3.6));
+  }
+}
+function update(){
+  if(!sigs.length){say('No mapped signals found on this route.');return}
+  next=sigs.find(s=>s.s>along+15)||null;
+  [...$('list').children].forEach((li,i)=>li.className=sigs[i].s<=along+15?'done':'');
+  $('sync').disabled=!next;$('spd').textContent='–';$('sign').style.borderColor='var(--stop)';
+  if(!next){say('No more signals ahead.');return}
+  const dist=next.s-along,n=`Signal ${sigs.indexOf(next)+1} of ${sigs.length}, ${(dist/1000).toFixed(2)} km ahead. `;
+  const t0=saved(next);
+  if(!t0){say(n+'No timing yet. Tap the button when you see it turn green.');return}
+  const v=advise(dist,t0);
+  if(v<10){say(n+'No comfortable speed. Drive normally and be ready to stop.');return}
+  $('spd').textContent=v;$('sign').style.borderColor='var(--go)';say(n+'Estimated from your saved timing.');
+}
+$('sync').onclick=()=>{if(!next)return;try{localStorage.setItem(key(next),Date.now())}catch(e){say('This browser could not save the timing.');return}update()};
+$('start').onclick=()=>{
+  if(!$('dest').value.trim())return say('Enter a destination first.');
+  if(!navigator.geolocation)return say('This browser has no location support.');
+  navigator.geolocation.clearWatch(watch);clearInterval(timer);route=[];sigs=[];
+  say('Getting your location…');
+  let busy=false;
+  watch=navigator.geolocation.watchPosition(async g=>{
+    pos=[g.coords.latitude,g.coords.longitude];
+    if(busy)return;
+    if(!route.length||!timer){
+      busy=true;
+      try{await build(pos);timer=setInterval(update,1000);busy=false}
+      catch(e){navigator.geolocation.clearWatch(watch);route=[];say(e.message+' Tap Start to retry.');return}
+    }
+    const l=locate(pos);
+    if(l.off>80){say('You are off the route. Tap Start to reroute.');clearInterval(timer);$('spd').textContent='–';return}
+    along=l.s;
+  },e=>say('Location unavailable: '+e.message),{enableHighAccuracy:true});
+  timer=0;
+};
+</script></body></html>
